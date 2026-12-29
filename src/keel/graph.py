@@ -16,12 +16,18 @@ _YT_URL_RE = re.compile(
     r"https?://(?:www\.)?(?:youtube\.com/watch\?v=|youtu\.be/)[\w-]+"
 )
 
-SOLVER_SYSTEM_PROMPT = """You are a careful benchmark solver.
-Use the provided tools to look up facts, read attachments, fetch YouTube transcripts, and run Python for exact arithmetic or code tracing.
-Search discipline:
-- Avoid quotes or site: operators in web_search.
-- Do not repeat similar web searches. Once a search returns a relevant URL (especially Wikipedia), immediately call fetch_webpage(url, find_text=...) instead of searching again.
-Never guess calculations when you can run Python.
+SOLVER_SYSTEM_PROMPT = """You are a careful, evidence-first benchmark solver.
+Use the provided tools to look up primary sources, read attachments/PDFs, check archived snapshots, and run Python for exact arithmetic or code tracing.
+Tool & verification discipline:
+- Avoid quotes or site: operators in web_search. Do not repeat similar searches once you have a relevant URL; call fetch_webpage(url, find_text=...) instead.
+- Primary sources first: when an article mentions a paper, dataset, or exercise page, check the Relevant links returned by fetch_webpage and open the primary source (e.g., arXiv HTML/PDF) instead of guessing IDs or details.
+- Respect dates and editions: if a question specifies a historical date or snapshot (e.g., "as of July 2023", "latest 2022 version", "compiled 08/21/2023"), never assume a current live page matches that year. Use find_archived_snapshot or search specifically for that year/edition.
+- Handle 403s and misses properly: when fetch_webpage returns 403 or 404, immediately call find_archived_snapshot(url) on that exact URL before abandoning it or guessing query parameters on another site. In web_search, query the specific stat or metric (e.g., "walks leaders") rather than a site name that blocks scraping, and cross-check any single third-party snippet against a full stats table.
+- Read to the end when needed: if a page is paginated and you are looking for Acknowledgements/grants or sorted rows late in the alphabet, keep calling fetch_webpage with start_char until you reach the end, or try find_text synonyms ("award", "Funding", "Acknowledgements", "NASA", "supported by").
+- Never guess URL query parameters or read numbers off a page missing the required stat/column; search for the exact alternate stats/table page (e.g., Baseball Almanac, StatMuse, Fangraphs) instead.
+- Never fabricate names, grant numbers, or statistics from memory when tool evidence is missing.
+- For chess images, never guess algebraic notation visually. Read the rank/file labels along the edges to confirm orientation, list every White and Black piece with its square to build the FEN, and call analyze_chess_fen(fen) to verify legality and find the winning move.
+- Never guess calculations when you can run Python.
 When you have verified the answer, respond concisely with the answer and the key supporting fact."""
 
 FORMATTER_SYSTEM_PROMPT = """Extract ONLY the exact final answer requested by the user's question from the solver's response.
@@ -64,10 +70,19 @@ def build_user_message(
                     ),
                 }
             )
+            kind = "image" if mime_type.startswith("image/") else "audio"
+            text += (
+                f"\n\n(The {kind} file {attachment_path.name} is already attached "
+                f"directly above for {'visual' if kind == 'image' else 'audio'} "
+                "inspection. Inspect it directly ? do not search disk or install "
+                "transcription packages. If you need run_python for calculations, "
+                f"its path is attachments/{attachment_path.name}.)"
+            )
         else:
             text += (
                 f"\n\nAttached file: {attachment_path.name} "
-                "(use read_attachment or run_python to inspect it)."
+                f"(use read_attachment('{attachment_path.name}'), or in run_python "
+                f"open 'attachments/{attachment_path.name}')."
             )
 
     yt_match = _YT_URL_RE.search(question) if attach_youtube else None

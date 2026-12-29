@@ -29,9 +29,17 @@ def append_cache(cache_path: Path, row: dict) -> None:
         fh.write(json.dumps(row, ensure_ascii=False) + "\n")
 
 
-def run_task_stream(graph, user_msg, max_rounds: int) -> str:
+def save_trace(traces_dir: Path, task_id: str, payload: dict) -> None:
+    traces_dir.mkdir(parents=True, exist_ok=True)
+    (traces_dir / f"{task_id}.json").write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+
+def run_task_stream(graph, user_msg, max_rounds: int) -> tuple[str, list[dict]]:
     final_answer = ""
-    recursion_limit = max(20, max_rounds * 3 + 5)
+    trace: list[dict] = []
+    recursion_limit = max(25, max_rounds * 3 + 6)
     for chunk in graph.stream(
         {"messages": [user_msg]},
         config={"recursion_limit": recursion_limit},
@@ -43,18 +51,25 @@ def run_task_stream(graph, user_msg, max_rounds: int) -> str:
                     calls = getattr(msg, "tool_calls", None)
                     if calls:
                         for call in calls:
+                            trace.append(
+                                {"node": "tool_call", "name": call["name"], "args": call["args"]}
+                            )
                             args_preview = str(call["args"])[:120]
                             print(f"    [tool_call] {call['name']}({args_preview})")
                     else:
-                        preview = _extract_text(msg.content).replace("\n", " ")[:140]
+                        draft = _extract_text(msg.content)
+                        trace.append({"node": "draft", "text": draft})
+                        preview = draft.replace("\n", " ")[:140]
                         print(f"    [draft    ] {preview}")
             elif node == "tools":
                 for msg in update.get("messages", []):
-                    preview = str(msg.content).replace("\n", " ")[:140]
+                    out = str(msg.content)
+                    trace.append({"node": "tool_out", "name": msg.name, "output": out[:4000]})
+                    preview = out.replace("\n", " ")[:140]
                     print(f"    [tool_out ] {msg.name}: {preview}")
             elif node == "format":
                 final_answer = update.get("final_answer", "")
-    return final_answer
+    return final_answer, trace
 
 
 def main() -> None:
@@ -74,14 +89,19 @@ def main() -> None:
     parser.add_argument(
         "--max-rounds",
         type=int,
-        default=4,
-        help="Max tool-calling rounds per task before forcing a final answer (default: 4).",
+        default=6,
+        help="Max tool-calling rounds per task before forcing a final answer (default: 6).",
     )
     parser.add_argument(
         "--task-id",
         action="append",
         default=[],
         help="Run only specific task_id(s) (can be repeated).",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Re-run specified --task-id(s) even if already cached.",
     )
     parser.add_argument(
         "--sleep",
@@ -102,8 +122,12 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    if args.force and not args.task_id:
+        parser.error("--force requires at least one --task-id so you don't wipe all 20 cached tasks.")
+
     settings = load_settings()
     cache_path = settings.data_dir / CACHE_FILENAME
+    traces_dir = settings.data_dir / "traces"
     cached = load_cache(cache_path)
 
     questions = fetch_questions(settings)
@@ -126,7 +150,7 @@ def main() -> None:
         task_id = task["task_id"]
         if target_ids and task_id not in target_ids:
             continue
-        if task_id in cached:
+        if task_id in cached and not (args.force and task_id in target_ids):
             print(
                 f"[{idx:02d}/{len(questions)}] SKIP {task_id} -> "
                 f"{cached[task_id]['submitted_answer']!r}"
@@ -148,7 +172,17 @@ def main() -> None:
             user_msg = build_user_message(
                 question, attachment_path, attach_youtube=attach_youtube
             )
-            answer = run_task_stream(graph, user_msg, args.max_rounds)
+            for attempt in range(3):
+                try:
+                    answer, trace = run_task_stream(graph, user_msg, args.max_rounds)
+                    break
+                except Exception as exc:
+                    msg = str(exc)
+                    if attempt < 2 and ("503" in msg or "UNAVAILABLE" in msg):
+                        print(f"    [retry {attempt + 1}/2] transient 503; waiting 20s...")
+                        time.sleep(20)
+                        continue
+                    raise
             elapsed = round(time.perf_counter() - t0, 1)
             row = {
                 "task_id": task_id,
@@ -160,6 +194,7 @@ def main() -> None:
             }
             cached[task_id] = row
             append_cache(cache_path, row)
+            save_trace(traces_dir, task_id, {**row, "question": question, "trace": trace})
             print(f"           OK ({elapsed}s) -> {answer!r}")
         except Exception as exc:
             elapsed = round(time.perf_counter() - t0, 1)
