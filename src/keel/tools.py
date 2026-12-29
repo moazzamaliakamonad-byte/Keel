@@ -1,3 +1,4 @@
+import time
 import httpx
 from bs4 import BeautifulSoup
 from ddgs import DDGS
@@ -20,14 +21,25 @@ USER_AGENT = "keel/0.1 (https://github.com/moazzamaliakamonad-byte/keel)"
 
 @tool
 def web_search(query: str, max_results: int = 5) -> str:
-    """Search the web and return matching page titles, URLs, and snippets."""
-    try:
-        results = DDGS(timeout=10).text(query, max_results=max_results)
-    except DDGSException as exc:
-        return f"Search failed: {exc}"
+    """Search the web for URLs and short snippets. Follow up with fetch_webpage to read full page content."""
+    results = []
+    last_err = None
+    for attempt in range(3):
+        try:
+            results = DDGS(timeout=10).text(query, max_results=max_results)
+            if results:
+                break
+        except DDGSException as exc:
+            last_err = exc
+        if attempt < 2:
+            time.sleep(1.0)
 
     if not results:
-        return "No results found."
+        detail = str(last_err).rstrip(".") if last_err else "No results found"
+        return (
+            f"Search failed: {detail}. Avoid quotes or site: operators, "
+            "or call fetch_webpage directly on a URL already returned."
+        )
 
     lines = []
     for i, item in enumerate(results, 1):
@@ -36,12 +48,16 @@ def web_search(query: str, max_results: int = 5) -> str:
             f"   URL: {item.get('href', '')}\n"
             f"   {item.get('body', '')}"
         )
+    lines.append(
+        "\n(Snippets are incomplete. Call fetch_webpage(url=..., find_text=...) "
+        "on the best URL above instead of repeating web_search.)"
+    )
     return "\n".join(lines)
 
 
 @tool
-def fetch_webpage(url: str) -> str:
-    """Fetch a webpage and return its cleaned plain text (truncated to fit context)."""
+def fetch_webpage(url: str, start_char: int = 0, find_text: str = "") -> str:
+    """Fetch a webpage as plain text. Use find_text to jump to a section (e.g. 'Discography') or start_char to read further."""
     try:
         response = httpx.get(
             url,
@@ -60,9 +76,27 @@ def fetch_webpage(url: str) -> str:
     text = "\n".join(
         line.strip() for line in soup.get_text("\n").splitlines() if line.strip()
     )
-    if len(text) > MAX_PAGE_CHARS:
-        return text[:MAX_PAGE_CHARS] + "\n...[truncated]"
-    return text
+    total = len(text)
+
+    if find_text:
+        idx = text.lower().find(find_text.lower())
+        if idx == -1:
+            return f"Text {find_text!r} not found in {url} ({total} chars)."
+        start_char = max(0, idx - 400)
+
+    start_char = max(0, start_char)
+    if start_char >= total:
+        return f"start_char={start_char} is past end of page ({total} chars)."
+
+    end_char = min(total, start_char + MAX_PAGE_CHARS)
+    chunk = text[start_char:end_char]
+    if end_char < total or start_char > 0:
+        return (
+            f"{chunk}\n"
+            f"...[showing chars {start_char}:{end_char} of {total}; "
+            f"call fetch_webpage(url, start_char={end_char}) or pass find_text=...]"
+        )
+    return chunk
 
 
 _YT_ID_RE = re.compile(r"(?:v=|youtu\.be/|shorts/|live/|embed/)([\w-]{11})")
