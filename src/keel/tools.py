@@ -457,14 +457,27 @@ def analyze_chess_fen(fen: str, depth: int = 4) -> str:
             m = entry[3] if entry else None
         return " ".join(sans)
 
+    base_depth = min(search_depth, 4)
     results = []
     for m in order_moves(board, list(board.legal_moves)):
         san = board.san(m)
         board.push(m)
-        sc = -negamax(board, search_depth - 1, -10**9, 10**9, 1, 2)
+        sc = -negamax(board, base_depth - 1, -10**9, 10**9, 1, 2)
         board.pop()
-        results.append((sc, san, pv_str(board, m)))
+        results.append((sc, m, san, pv_str(board, m)))
     results.sort(key=lambda x: -x[0])
+
+    if search_depth >= 5:
+        refined = []
+        for _, m, san, _ in results[:10]:
+            board.push(m)
+            sc = -negamax(board, search_depth - 1, -10**9, 10**9, 1, 2)
+            board.pop()
+            refined.append((sc, m, san, pv_str(board, m)))
+        refined.sort(key=lambda x: -x[0])
+        results = refined + results[10:]
+
+    results = [(sc, san, pv) for sc, _, san, pv in results]
 
     side = "White" if board.turn == chess.WHITE else "Black"
     lines = [

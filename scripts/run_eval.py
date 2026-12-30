@@ -172,17 +172,7 @@ def main() -> None:
             user_msg = build_user_message(
                 question, attachment_path, attach_youtube=attach_youtube
             )
-            for attempt in range(3):
-                try:
-                    answer, trace = run_task_stream(graph, user_msg, args.max_rounds)
-                    break
-                except Exception as exc:
-                    msg = str(exc)
-                    if attempt < 2 and ("503" in msg or "UNAVAILABLE" in msg):
-                        print(f"    [retry {attempt + 1}/2] transient 503; waiting 20s...")
-                        time.sleep(20)
-                        continue
-                    raise
+            answer, trace = run_task_stream(graph, user_msg, args.max_rounds)
             elapsed = round(time.perf_counter() - t0, 1)
             row = {
                 "task_id": task_id,

@@ -1,6 +1,7 @@
 ﻿import base64
 import mimetypes
 import re
+import time
 from pathlib import Path
 
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -74,7 +75,7 @@ def build_user_message(
             text += (
                 f"\n\n(The {kind} file {attachment_path.name} is already attached "
                 f"directly above for {'visual' if kind == 'image' else 'audio'} "
-                "inspection. Inspect it directly ? do not search disk or install "
+                "inspection. Inspect it directly - do not search disk or install "
                 "transcription packages. If you need run_python for calculations, "
                 f"its path is attachments/{attachment_path.name}.)"
             )
@@ -149,6 +150,49 @@ def _build_wrapup_message(messages) -> HumanMessage:
     return HumanMessage(content=f"{first}{suffix}")
 
 
+
+def _is_transient_error(exc: Exception) -> bool:
+    msg = str(exc).upper()
+    if "429" in msg or "RESOURCE_EXHAUSTED" in msg or "QUOTA" in msg:
+        return False
+    return any(
+        token in msg
+        for token in (
+            "503",
+            "UNAVAILABLE",
+            "500",
+            "INTERNAL",
+            "504",
+            "DEADLINE_EXCEEDED",
+            "OVERLOADED",
+            "HIGH DEMAND",
+        )
+    )
+
+
+def _invoke_with_retry(
+    llm,
+    messages,
+    label: str,
+    max_retries: int = 5,
+    base_delay: float = 15.0,
+):
+    """Invoke a chat model, retrying only transient server errors."""
+    for attempt in range(max_retries + 1):
+        try:
+            return llm.invoke(messages)
+        except Exception as exc:
+            if attempt >= max_retries or not _is_transient_error(exc):
+                raise
+            delay = min(base_delay * (attempt + 1), 60.0)
+            print(
+                f"    [retry {label} {attempt + 1}/{max_retries}] "
+                f"transient error ({type(exc).__name__}); waiting {int(delay)}s...",
+                flush=True,
+            )
+            time.sleep(delay)
+
+
 def build_graph(
     settings: Settings,
     solver_provider: str = "gemini",
@@ -172,12 +216,16 @@ def build_graph(
         rounds = _tool_rounds_used(state["messages"])
         if rounds >= max_tool_rounds:
             wrapup = _build_wrapup_message(state["messages"])
-            response = solver_base_llm.invoke(
-                [SystemMessage(content=SOLVER_SYSTEM_PROMPT), wrapup]
+            response = _invoke_with_retry(
+                solver_base_llm,
+                [SystemMessage(content=SOLVER_SYSTEM_PROMPT), wrapup],
+                label="solve_wrapup",
             )
         else:
-            response = solver_llm.invoke(
-                [SystemMessage(content=SOLVER_SYSTEM_PROMPT), *state["messages"]]
+            response = _invoke_with_retry(
+                solver_llm,
+                [SystemMessage(content=SOLVER_SYSTEM_PROMPT), *state["messages"]],
+                label=f"solve_r{rounds + 1}",
             )
         return {"messages": [response]}
 
@@ -193,13 +241,15 @@ def build_graph(
     def format_answer(state: AgentState) -> dict:
         question = _extract_text(state["messages"][0].content)
         draft = _latest_draft_text(state["messages"])
-        response = formatter_llm.invoke(
+        response = _invoke_with_retry(
+            formatter_llm,
             [
                 SystemMessage(content=FORMATTER_SYSTEM_PROMPT),
                 HumanMessage(
                     content=f"Question:\n{question}\n\nSolver response:\n{draft}"
                 ),
-            ]
+            ],
+            label="format",
         )
         raw_final = _extract_text(response.content)
         return {"final_answer": normalize_answer(raw_final)}
